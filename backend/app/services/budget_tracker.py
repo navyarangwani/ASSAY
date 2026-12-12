@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Any
 
 from backend.app.config.budgets import BUDGET_PROFILES, BudgetProfile
 
@@ -22,6 +23,21 @@ class BudgetTracker:
     @classmethod
     def from_profile_name(cls, name: str) -> "BudgetTracker":
         return cls(profile=BUDGET_PROFILES.get(name, BUDGET_PROFILES["DEMO"]))
+
+    @classmethod
+    def from_dict(cls, profile_name: str, data: dict[str, Any] | None) -> "BudgetTracker":
+        """Restore persisted BudgetTracker state across worker crashes and restarts."""
+        tracker = cls.from_profile_name(profile_name)
+        if not data:
+            return tracker
+        tracker.spent_inr = Decimal(str(data.get("spent_inr", "0.00")))
+        tracker.reserved_inr = Decimal("0.00")  # Uncommitted reservations lapse cleanly on crash
+        tracker.model_calls = int(data.get("model_calls", 0))
+        tracker.reserved_calls = 0
+        raw_repairs = data.get("control_repairs")
+        if isinstance(raw_repairs, dict):
+            tracker.control_repairs = {str(k): int(v) for k, v in raw_repairs.items()}
+        return tracker
 
     def reserve(self, estimated_cost_inr: Decimal, calls: int = 1) -> Decimal:
         """Verify quota, reserve budget before execution, and return reservation amount."""
@@ -57,11 +73,14 @@ class BudgetTracker:
     def record_repair(self, control_id: str) -> None:
         self.control_repairs[control_id] = self.control_repairs.get(control_id, 0) + 1
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "profile": self.profile.name,
             "spent_inr": str(self.spent_inr),
+            "reserved_inr": str(self.reserved_inr),
             "model_calls": self.model_calls,
+            "reserved_calls": self.reserved_calls,
+            "control_repairs": dict(self.control_repairs),
             "max_run_cost_inr": str(self.profile.max_run_cost_inr),
             "max_model_calls": self.profile.max_model_calls,
         }

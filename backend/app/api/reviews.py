@@ -16,7 +16,13 @@ from backend.app.models.app_models import (
     ReviewerLesson,
 )
 from backend.app.schemas.enums import FindingLifecycleStatus, LessonStatus
-from backend.app.services.memory import approve_lesson, propose_lesson, revoke_lesson
+from backend.app.services.memory import (
+    approve_lesson,
+    expire_lesson,
+    propose_lesson,
+    reject_lesson,
+    revoke_lesson,
+)
 
 router = APIRouter(tags=["reviews"])
 
@@ -34,6 +40,7 @@ class ProposeLessonRequest(BaseModel):
 @router.get("/reviews/pending")
 def list_pending_reviews(db: DbDep, ctx: ActorDep) -> dict[str, list[dict[str, Any]]]:
     """Return workspace-scoped pending H1 clarifications, H5/H6 findings, and H7 lessons."""
+    require_permission(ctx, "run:read")
     clarifications = (
         db.execute(
             select(Interpretation)
@@ -91,6 +98,7 @@ def list_pending_reviews(db: DbDep, ctx: ActorDep) -> dict[str, list[dict[str, A
 
 @router.get("/lessons")
 def list_lessons(db: DbDep, ctx: ActorDep) -> list[dict[str, Any]]:
+    require_permission(ctx, "run:read")
     rows = (
         db.execute(select(ReviewerLesson).where(ReviewerLesson.workspace_id == ctx.workspace_id))
         .scalars()
@@ -133,6 +141,7 @@ def create_lesson(db: DbDep, ctx: ActorDep, body: ProposeLessonRequest) -> dict[
 
 @router.post("/lessons/{lesson_id}/approve")
 def approve_reviewer_lesson(db: DbDep, ctx: ActorDep, lesson_id: str) -> dict[str, Any]:
+    require_permission(ctx, "lesson:approve")
     try:
         lesson = approve_lesson(
             db,
@@ -150,8 +159,43 @@ def approve_reviewer_lesson(db: DbDep, ctx: ActorDep, lesson_id: str) -> dict[st
 
 @router.post("/lessons/{lesson_id}/revoke")
 def revoke_reviewer_lesson(db: DbDep, ctx: ActorDep, lesson_id: str) -> dict[str, Any]:
+    require_permission(ctx, "lesson:revoke")
     try:
         lesson = revoke_lesson(
+            db,
+            workspace_id=ctx.workspace_id,
+            lesson_id=lesson_id,
+            actor_role=ctx.role,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {"lesson_id": lesson.id, "status": lesson.status}
+
+
+@router.post("/lessons/{lesson_id}/reject")
+def reject_reviewer_lesson(db: DbDep, ctx: ActorDep, lesson_id: str) -> dict[str, Any]:
+    require_permission(ctx, "lesson:approve")
+    try:
+        lesson = reject_lesson(
+            db,
+            workspace_id=ctx.workspace_id,
+            lesson_id=lesson_id,
+            actor_role=ctx.role,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {"lesson_id": lesson.id, "status": lesson.status}
+
+
+@router.post("/lessons/{lesson_id}/expire")
+def expire_reviewer_lesson(db: DbDep, ctx: ActorDep, lesson_id: str) -> dict[str, Any]:
+    require_permission(ctx, "lesson:revoke")
+    try:
+        lesson = expire_lesson(
             db,
             workspace_id=ctx.workspace_id,
             lesson_id=lesson_id,

@@ -1,4 +1,4 @@
-"""Deterministic count reconciliation and mathematical invariant checks."""
+"""Deterministic count reconciliation and snapshot population invariant checks."""
 
 from collections import Counter
 from dataclasses import dataclass, field
@@ -15,11 +15,24 @@ class ReconciliationReport:
     errors: list[str] = field(default_factory=list)
 
 
-def reconcile_classifications(rows: list[dict[str, Any]]) -> ReconciliationReport:
-    """Verify Eligible = PASS + FAIL + UNKNOWN + EXEMPT + NOT_TESTED and unique entity IDs."""
+def reconcile_classifications(
+    rows: list[dict[str, Any]],
+    *,
+    total_rows: int | None = None,
+    truncated: bool = False,
+    expected_eligible_count: int | None = None,
+    expected_population_keys: set[str] | None = None,
+) -> ReconciliationReport:
+    """Verify full-population completeness, unique keys, and status conservation invariants."""
     errors: list[str] = []
+    if truncated or (total_rows is not None and total_rows != len(rows)):
+        errors.append(
+            f"Truncated classification output detected: persisted={len(rows)}, total={total_rows}."
+        )
+
     entity_ids = [str(r["entity_id"]) for r in rows]
-    if len(entity_ids) != len(set(entity_ids)):
+    entity_set = set(entity_ids)
+    if len(entity_ids) != len(entity_set):
         errors.append("Duplicate entity_id detected in classification output.")
 
     valid_statuses = {s.value for s in ClassificationStatus}
@@ -39,6 +52,17 @@ def reconcile_classifications(rows: list[dict[str, Any]]) -> ReconciliationRepor
     fail_count = status_counts[ClassificationStatus.FAIL.value]
     if fail_count > eligible:
         errors.append("FAIL count exceeds eligible population.")
+
+    if expected_eligible_count is not None and eligible != expected_eligible_count:
+        errors.append(
+            f"Snapshot population mismatch: {eligible} classified vs {expected_eligible_count}."
+        )
+    if expected_population_keys is not None and entity_set != expected_population_keys:
+        missing = len(expected_population_keys - entity_set)
+        extra = len(entity_set - expected_population_keys)
+        errors.append(
+            f"Population key mismatch against snapshot: missing={missing}, extra={extra}."
+        )
 
     summary = {s: status_counts[s] for s in valid_statuses}
     if sum(summary[s] for s in eligible_statuses) != eligible:

@@ -25,10 +25,13 @@ from backend.app.models.app_models import (
     Base,
     EvidenceEvent,
     Finding,
+    User,
     Workspace,
+    WorkspaceMembership,
 )
 from backend.app.providers.llm import ModelProviderAdapter
 from backend.app.schemas.enums import Role, VerificationStatus
+from backend.app.services.auth import issue_access_token
 from backend.app.services.evidence import collect_and_seal_evidence
 from backend.app.services.integrity import (
     CheckpointSigner,
@@ -127,6 +130,18 @@ def test_evidence_hash_chain_and_tamper_detection_e2e_007() -> None:
     signer = CheckpointSigner()
     with SessionLocal() as db:
         db.add(Workspace(id="WS-1", name="Acme"))
+        db.add_all(
+            [
+                User(id="REV-1", email="rev1@acme.test", display_name="Reviewer 1"),
+                User(id="ADM-1", email="adm1@acme.test", display_name="Admin 1"),
+            ]
+        )
+        db.add_all(
+            [
+                WorkspaceMembership(workspace_id="WS-1", user_id="REV-1", role="REVIEWER"),
+                WorkspaceMembership(workspace_id="WS-1", user_id="ADM-1", role="ADMINISTRATOR"),
+            ]
+        )
         db.add(
             AuditRun(
                 id="RUN-1",
@@ -234,6 +249,18 @@ def test_hitl_review_409_locking_and_scoped_memory_e2e_006() -> None:
     SessionLocal = _make_db_factory()
     with SessionLocal() as db:
         db.add(Workspace(id="WS-1", name="Acme"))
+        db.add_all(
+            [
+                User(id="REV-1", email="rev1@acme.test", display_name="Reviewer 1"),
+                User(id="ADM-1", email="adm1@acme.test", display_name="Admin 1"),
+            ]
+        )
+        db.add_all(
+            [
+                WorkspaceMembership(workspace_id="WS-1", user_id="REV-1", role="REVIEWER"),
+                WorkspaceMembership(workspace_id="WS-1", user_id="ADM-1", role="ADMINISTRATOR"),
+            ]
+        )
         db.add(
             AuditRun(
                 id="RUN-1",
@@ -267,8 +294,14 @@ def test_hitl_review_409_locking_and_scoped_memory_e2e_006() -> None:
     app.dependency_overrides[get_app_db] = _override_db
     try:
         client = TestClient(app)
-        hdr_rev = {"X-Workspace-ID": "WS-1", "X-User-ID": "REV-1", "X-User-Role": "REVIEWER"}
-        hdr_adm = {"X-Workspace-ID": "WS-1", "X-User-ID": "ADM-1", "X-User-Role": "ADMINISTRATOR"}
+        hdr_rev = {
+            "Authorization": f"Bearer {issue_access_token('REV-1')}",
+            "X-Workspace-ID": "WS-1",
+        }
+        hdr_adm = {
+            "Authorization": f"Bearer {issue_access_token('ADM-1')}",
+            "X-Workspace-ID": "WS-1",
+        }
 
         # Admin cannot submit finding reviews
         assert (

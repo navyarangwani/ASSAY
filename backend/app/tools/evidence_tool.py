@@ -27,9 +27,11 @@ def get_records_duckdb(
     key_column: str,
     entity_ids: list[str],
     limit: int = 200,
+    allowed_tables: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch bounded, sanitized evidence rows for specific entity IDs from DuckDB."""
-    if table not in DEFAULT_ALLOWED_TABLES or not _SAFE_ID.match(key_column):
+    effective_tables = allowed_tables if allowed_tables is not None else DEFAULT_ALLOWED_TABLES
+    if table not in effective_tables or not _SAFE_ID.match(key_column):
         raise PermissionError(f"Table or key column not allowlisted: {table}.{key_column}")
     if not entity_ids:
         return []
@@ -51,9 +53,11 @@ def get_records_postgres(
     key_column: str,
     entity_ids: list[str],
     limit: int = 200,
+    allowed_tables: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch bounded, sanitized evidence rows for specific entity IDs from PostgreSQL."""
-    if table not in DEFAULT_ALLOWED_TABLES or not _SAFE_ID.match(key_column):
+    effective_tables = allowed_tables if allowed_tables is not None else DEFAULT_ALLOWED_TABLES
+    if table not in effective_tables or not _SAFE_ID.match(key_column):
         raise PermissionError(f"Table or key column not allowlisted: {table}.{key_column}")
     if not entity_ids:
         return []

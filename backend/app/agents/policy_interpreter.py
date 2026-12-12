@@ -92,11 +92,17 @@ class PolicyInterpreterAgent:
 
             for ir in candidates:
                 report = validate_control_ir(ir, source_document_text=clause.raw_text)
-                # Accept AMBIGUOUS or UNSUPPORTED_CONTROL downstream; reject hallucinated quotes
-                quote_failures = [e for e in report.errors if e.startswith("C1:")]
-                if quote_failures:
+                blocking_errors = [
+                    e
+                    for e in report.errors
+                    if not (
+                        (e.startswith("C4:") and ir.status == ControlStatus.AMBIGUOUS)
+                        or (e.startswith("C5:") and ir.status == ControlStatus.UNSUPPORTED_CONTROL)
+                    )
+                ]
+                if blocking_errors:
                     outcome.rejected.append(
-                        {"control_id": ir.control_id, "error": "; ".join(quote_failures)}
+                        {"control_id": ir.control_id, "error": "; ".join(blocking_errors)}
                     )
                     continue
                 outcome.accepted.append(ir)

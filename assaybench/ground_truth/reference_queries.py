@@ -24,9 +24,17 @@ REFERENCE_SQL: dict[str, dict[str, str]] = {
                 GROUP BY a.po_id
             ),
             exemptions AS (
-                SELECT DISTINCT entity_id AS po_id
-                FROM approved_exceptions
-                WHERE entity_type = 'purchase_order' AND scope = 'P2P-001'
+                SELECT DISTINCT ex.entity_id AS po_id
+                FROM approved_exceptions ex
+                JOIN purchase_orders ep ON ep.po_id = ex.entity_id
+                JOIN employee_authorizations eauth
+                  ON eauth.employee_id = ex.approver_id
+                 AND eauth.valid_from <= ex.valid_from
+                 AND (eauth.valid_to IS NULL OR eauth.valid_to >= ex.valid_from)
+                WHERE ex.entity_type = 'purchase_order'
+                  AND ex.scope = 'P2P-001'
+                  AND ex.valid_from <= ep.issued_at
+                  AND (ex.valid_to IS NULL OR ex.valid_to >= ep.issued_at)
             )
             SELECT p.po_id AS entity_id,
                    CASE

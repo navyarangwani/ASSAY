@@ -1,8 +1,9 @@
-"""Policy upload validation, PyMuPDF text extraction, chunking, and clause coverage tracking."""
+"""Policy upload validation, PyMuPDF text extraction, chunking, and atomic version ingestion."""
 
 import hashlib
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pymupdf
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.models.app_models import Policy, PolicyClause, PolicyVersion
 from backend.app.schemas.enums import ClauseCategory
+from backend.app.services.storage import store_policy_bytes
 
 MAX_POLICY_BYTES = 10 * 1024 * 1024  # 10 MB
 
@@ -43,6 +45,7 @@ class IngestionResult:
     policy_version_id: str
     version: int
     sha256: str
+    storage_uri: str
     reused: bool
     pages: list[ExtractedPage]
     clauses: list[ChunkedClause]
@@ -50,7 +53,7 @@ class IngestionResult:
 
 
 def extract_document_pages(filename: str, content: bytes) -> list[ExtractedPage]:
-    """Extract clean text pages from PDF or UTF-8 text; reject encrypted or image-only PDFs."""
+    """Extract clean text pages from PDF or UTF-8 text; reject encrypted, bad, or scan PDFs."""
     if not content or len(content) > MAX_POLICY_BYTES:
         raise ValueError("Policy file is empty or exceeds 10 MB limit.")
 
@@ -58,16 +61,22 @@ def extract_document_pages(filename: str, content: bytes) -> list[ExtractedPage]
     if lower.endswith(".pdf"):
         if not content.startswith(b"%PDF-"):
             raise ValueError("Invalid PDF signature.")
-        doc: Any = pymupdf.open(stream=content, filetype="pdf")  # type: ignore[no-untyped-call]
+        doc: Any = None
         try:
+            doc = pymupdf.open(stream=content, filetype="pdf")  # type: ignore[no-untyped-call]
             if doc.is_encrypted:
                 raise ValueError("Encrypted PDFs are unsupported in V1.")
             pages = [
                 ExtractedPage(page_number=idx + 1, text=page.get_text("text") or "")
                 for idx, page in enumerate(doc)
             ]
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Corrupted or unreadable PDF document: {exc}") from exc
         finally:
-            doc.close()
+            if doc is not None:
+                doc.close()
 
         if not any(p.text.strip() for p in pages):
             raise ValueError("Image-only PDF detected; OCR is unsupported in V1.")
@@ -104,7 +113,7 @@ def _classify_clause(text: str) -> ClauseCategory:
 
 
 def chunk_pages_into_clauses(pages: list[ExtractedPage]) -> list[ChunkedClause]:
-    """Chunk pages by sections and paragraphs while retaining offsets and coverage categories."""
+    """Chunk pages by sections/paragraphs with exact page-slice offsets for raw_text."""
     clauses: list[ChunkedClause] = []
     current_section = "1"
     for page in pages:
@@ -116,26 +125,32 @@ def chunk_pages_into_clauses(pages: list[ExtractedPage]) -> list[ChunkedClause]:
             block = raw_block.strip()
             if not block:
                 continue
-            start = page.text.find(block, offset)
-            end = start + len(block)
-            offset = end
+            block_start = page.text.find(block, offset)
+            block_end = block_start + len(block)
+            offset = block_end
 
             lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
             first_match = _SECTION_RE.match(lines[0])
             if first_match:
                 current_section = first_match.group(1)
-                body = "\n".join(lines[1:]).strip() if len(lines) > 1 else block
+                first_nl = block.find("\n")
+                body = block[first_nl + 1 :].strip() if first_nl != -1 and len(lines) > 1 else block
             else:
                 body = block
 
             if body:
+                body_start = page.text.find(body, block_start)
+                if body_start == -1:
+                    body_start = block_start
+                    body = block
+                body_end = body_start + len(body)
                 clauses.append(
                     ChunkedClause(
                         page_number=page.page_number,
                         section=current_section,
                         raw_text=body,
-                        char_start=start,
-                        char_end=end,
+                        char_start=body_start,
+                        char_end=body_end,
                         category=_classify_clause(body),
                     )
                 )
@@ -150,20 +165,35 @@ def ingest_policy_document(
     filename: str,
     content: bytes,
     policy_id: str | None = None,
+    auto_commit: bool = True,
+    storage_root: Path | None = None,
 ) -> IngestionResult:
-    """Validate, hash, extract, chunk, and persist an immutable PolicyVersion."""
+    """Validate, hash, store immutable bytes, extract, chunk, and persist a PolicyVersion."""
     digest = hashlib.sha256(content).hexdigest()
     pages = extract_document_pages(filename, content)
     clauses = chunk_pages_into_clauses(pages)
 
-    if policy_id:
-        existing = db.execute(
-            select(PolicyVersion).where(
-                PolicyVersion.policy_id == policy_id,
-                PolicyVersion.workspace_id == workspace_id,
-                PolicyVersion.sha256 == digest,
-            )
+    policy: Policy | None = None
+    if policy_id is not None:
+        policy = db.execute(
+            select(Policy).where(Policy.id == policy_id).with_for_update()
         ).scalar_one_or_none()
+        if policy is None or policy.workspace_id != workspace_id:
+            raise LookupError(f"Policy {policy_id} not found.")
+
+        existing = (
+            db.execute(
+                select(PolicyVersion)
+                .where(
+                    PolicyVersion.policy_id == policy_id,
+                    PolicyVersion.workspace_id == workspace_id,
+                    PolicyVersion.sha256 == digest,
+                )
+                .order_by(PolicyVersion.version.desc())
+            )
+            .scalars()
+            .first()
+        )
         if existing is not None:
             saved_clauses = (
                 db.execute(
@@ -188,14 +218,13 @@ def ingest_policy_document(
                 policy_version_id=existing.id,
                 version=existing.version,
                 sha256=digest,
+                storage_uri=existing.storage_uri,
                 reused=True,
                 pages=pages,
                 clauses=chunk_list,
                 coverage_report=_build_coverage(chunk_list),
             )
-
-    policy = db.get(Policy, policy_id) if policy_id else None
-    if policy is None:
+    else:
         policy = Policy(workspace_id=workspace_id, title=title)
         db.add(policy)
         db.flush()
@@ -207,12 +236,20 @@ def ingest_policy_document(
     ).scalar_one()
     next_version = int(max_ver) + 1
 
+    storage_uri, _ = store_policy_bytes(
+        workspace_id=workspace_id,
+        digest=digest,
+        filename=filename,
+        content=content,
+        root=storage_root,
+    )
+
     pv = PolicyVersion(
         policy_id=policy.id,
         workspace_id=workspace_id,
         version=next_version,
         sha256=digest,
-        storage_uri=f"local://policies/{workspace_id}/{policy.id}/v{next_version}/{filename}",
+        storage_uri=storage_uri,
         page_count=len(pages),
     )
     db.add(pv)
@@ -230,13 +267,16 @@ def ingest_policy_document(
                 category=ch.category.value,
             )
         )
-    db.commit()
+    db.flush()
+    if auto_commit:
+        db.commit()
 
     return IngestionResult(
         policy_id=policy.id,
         policy_version_id=pv.id,
         version=next_version,
         sha256=digest,
+        storage_uri=storage_uri,
         reused=False,
         pages=pages,
         clauses=clauses,
@@ -248,5 +288,4 @@ def _build_coverage(clauses: list[ChunkedClause]) -> dict[str, int]:
     counts: dict[str, int] = {cat.value: 0 for cat in ClauseCategory}
     for ch in clauses:
         counts[ch.category.value] += 1
-    counts["TOTAL_CLAUSES"] = len(clauses)
     return counts

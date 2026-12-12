@@ -5,7 +5,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend.app.models.app_models import ExecutionAttempt, WorkflowEvent
+from backend.app.models.app_models import AuditRun, ExecutionAttempt, WorkflowEvent
 
 
 def make_idempotency_key(
@@ -26,6 +26,22 @@ def find_committed_attempt(db: Session, idempotency_key: str) -> ExecutionAttemp
     ).scalar_one_or_none()
 
 
+def find_latest_succeeded_attempt(db: Session, control_run_id: str) -> ExecutionAttempt | None:
+    """Return latest succeeded ExecutionAttempt for a ControlRun regardless of attempt_number."""
+    return (
+        db.execute(
+            select(ExecutionAttempt)
+            .where(
+                ExecutionAttempt.control_run_id == control_run_id,
+                ExecutionAttempt.succeeded.is_(True),
+            )
+            .order_by(ExecutionAttempt.attempt_number.desc())
+        )
+        .scalars()
+        .first()
+    )
+
+
 def emit_workflow_event(
     db: Session,
     *,
@@ -33,7 +49,11 @@ def emit_workflow_event(
     event_type: str,
     payload: dict[str, Any] | None = None,
 ) -> WorkflowEvent:
-    """Persist a monotonically sequenced workflow event for SSE replay and audit traces."""
+    """Persist a monotonically sequenced workflow event serialized per AuditRun."""
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(
+            select(AuditRun.id).where(AuditRun.id == audit_run_id).with_for_update()
+        ).scalar_one_or_none()
     max_seq = db.execute(
         select(func.coalesce(func.max(WorkflowEvent.sequence), 0)).where(
             WorkflowEvent.audit_run_id == audit_run_id

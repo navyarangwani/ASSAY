@@ -28,10 +28,13 @@ from backend.app.models.app_models import (
     Base,
     EvidenceEvent,
     Finding,
+    User,
     Workspace,
+    WorkspaceMembership,
 )
 from backend.app.providers.llm import ModelProviderAdapter
 from backend.app.schemas.enums import LessonStatus, Role
+from backend.app.services.auth import issue_access_token
 from backend.app.services.evidence import collect_and_seal_evidence
 from backend.app.services.integrity import (
     CheckpointSigner,
@@ -121,13 +124,12 @@ def test_tamper_deletion_reordering_empty_and_wrong_key() -> None:
             )
         db.flush()
 
-        # Empty run integrity passes cleanly
+        # Empty unanchored run explicitly reports EMPTY_UNANCHORED and anchored=False
         empty_rep = verify_run_integrity(db, audit_run_id="RUN-EMPTY", public_key=signer.public_key)
-        assert (
-            empty_rep.records_checked == 0
-            and empty_rep.chain_valid
-            and empty_rep.checkpoint_signature_valid
-        )
+        assert empty_rep.records_checked == 0
+        assert empty_rep.status == "EMPTY_UNANCHORED"
+        assert empty_rep.anchored is False
+        assert empty_rep.checkpoint_signature_valid is False
 
         for i in (1, 2, 3):
             collect_and_seal_evidence(
@@ -375,6 +377,22 @@ def test_full_three_stage_api_pipeline_end_to_end() -> None:
     SessionLocal = _make_shared_sqlite()
     with SessionLocal() as db:
         db.add_all([Workspace(id="WS-A", name="Alpha"), Workspace(id="WS-B", name="Beta")])
+        db.add_all(
+            [
+                User(id="U-A", email="ua3@alpha.test", display_name="User A"),
+                User(id="REV-A", email="reva3@alpha.test", display_name="Reviewer A"),
+                User(id="MGR-A", email="mgra3@alpha.test", display_name="Manager A"),
+                User(id="REV-B", email="revb3@beta.test", display_name="Reviewer B"),
+            ]
+        )
+        db.add_all(
+            [
+                WorkspaceMembership(workspace_id="WS-A", user_id="U-A", role="ANALYST"),
+                WorkspaceMembership(workspace_id="WS-A", user_id="REV-A", role="REVIEWER"),
+                WorkspaceMembership(workspace_id="WS-A", user_id="MGR-A", role="MANAGER"),
+                WorkspaceMembership(workspace_id="WS-B", user_id="REV-B", role="REVIEWER"),
+            ]
+        )
         db.commit()
 
     def _override_db():
@@ -385,10 +403,22 @@ def test_full_three_stage_api_pipeline_end_to_end() -> None:
     try:
         with patch("backend.app.api.runs.AppSessionLocal", SessionLocal):
             client = TestClient(app)
-            hdr_a = {"X-Workspace-ID": "WS-A", "X-User-ID": "U-A", "X-User-Role": "ANALYST"}
-            hdr_rev_a = {"X-Workspace-ID": "WS-A", "X-User-ID": "REV-A", "X-User-Role": "REVIEWER"}
-            hdr_mgr_a = {"X-Workspace-ID": "WS-A", "X-User-ID": "MGR-A", "X-User-Role": "MANAGER"}
-            hdr_rev_b = {"X-Workspace-ID": "WS-B", "X-User-ID": "REV-B", "X-User-Role": "REVIEWER"}
+            hdr_a = {
+                "Authorization": f"Bearer {issue_access_token('U-A')}",
+                "X-Workspace-ID": "WS-A",
+            }
+            hdr_rev_a = {
+                "Authorization": f"Bearer {issue_access_token('REV-A')}",
+                "X-Workspace-ID": "WS-A",
+            }
+            hdr_mgr_a = {
+                "Authorization": f"Bearer {issue_access_token('MGR-A')}",
+                "X-Workspace-ID": "WS-A",
+            }
+            hdr_rev_b = {
+                "Authorization": f"Bearer {issue_access_token('REV-B')}",
+                "X-Workspace-ID": "WS-B",
+            }
 
             pdf = pymupdf.open()
             pg = pdf.new_page()

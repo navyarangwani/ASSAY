@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models for all 29 Application DB tables across 16 domain groups."""
+"""SQLAlchemy 2.0 ORM models for ASSAY Application DB tables across domain & runtime groups."""
 
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     String,
     Text,
@@ -190,6 +191,7 @@ class AuditRun(Base):
         ForeignKey("dataset_snapshots.id"), nullable=False
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    input_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     budget_profile: Mapped[str] = mapped_column(String(32), nullable=False)
     budget_used: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
@@ -233,6 +235,7 @@ class ExecutionAttempt(Base):
     idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
     sql_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(48))
+    repair_rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
     succeeded: Mapped[bool] = mapped_column(Boolean, default=False)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -306,6 +309,9 @@ class EvidenceEvent(Base):
 
 class Review(Base):
     __tablename__ = "reviews"
+    __table_args__ = (
+        UniqueConstraint("finding_id", "finding_version", name="uq_review_finding_version"),
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
     finding_id: Mapped[str] = mapped_column(ForeignKey("findings.id"), nullable=False, index=True)
     finding_version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -401,3 +407,82 @@ class EvaluationRun(Base):
     dataset_id: Mapped[str] = mapped_column(String(128), nullable=False)
     metrics: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class RunJob(Base):
+    __tablename__ = "run_jobs"
+    __table_args__ = (Index("ix_run_jobs_status_lease", "status", "lease_expires_at"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    audit_run_id: Mapped[str] = mapped_column(
+        ForeignKey("audit_runs.id"), nullable=False, index=True
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class CheckpointGate(Base):
+    __tablename__ = "checkpoint_gates"
+    __table_args__ = (
+        UniqueConstraint("audit_run_id", "gate_code", "target_id", name="uq_checkpoint_gate"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
+    audit_run_id: Mapped[str] = mapped_column(
+        ForeignKey("audit_runs.id"), nullable=False, index=True
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id"), nullable=False, index=True
+    )
+    gate_code: Mapped[str] = mapped_column(String(8), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class LangGraphCheckpoint(Base):
+    __tablename__ = "langgraph_checkpoints"
+    thread_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(128), primary_key=True, default="")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    parent_checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    checkpoint_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    checkpoint_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    metadata_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    metadata_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class LangGraphCheckpointBlob(Base):
+    __tablename__ = "langgraph_checkpoint_blobs"
+    thread_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(128), primary_key=True, default="")
+    channel: Mapped[str] = mapped_column(String(128), primary_key=True)
+    version: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    value_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+
+class LangGraphCheckpointWrite(Base):
+    __tablename__ = "langgraph_checkpoint_writes"
+    thread_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(128), primary_key=True, default="")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    idx: Mapped[int] = mapped_column(Integer, primary_key=True)
+    channel: Mapped[str] = mapped_column(String(128), nullable=False)
+    value_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    value_blob: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    task_path: Mapped[str] = mapped_column(String(256), nullable=False, default="")

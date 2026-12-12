@@ -1,6 +1,8 @@
-"""ASSAYBench detection and coverage metrics with abstention-gaming safeguards."""
+"""ASSAYBench detection and coverage metrics with duplicate/out-of-population guards."""
 
 from typing import Any
+
+_VALID_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN", "EXEMPT", "NOT_APPLICABLE", "NOT_TESTED"})
 
 
 def _safe_div(num: int, den: int) -> float:
@@ -11,15 +13,20 @@ def score_predictions(
     ground_truth: list[dict[str, Any]],
     predictions: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Score predictions against isolated ground truth by (rule_id, canonical entity_ids)."""
+    """Score predictions against isolated ground truth, penalizing duplicates and extra FAILs."""
     gt_map = {
         (row["rule_id"], tuple(sorted(row["entity_ids"]))): row["expected_status"]
         for row in ground_truth
     }
-    pred_map = {
-        (row["rule_id"], tuple(sorted(row["entity_ids"]))): row["predicted_status"]
-        for row in predictions
-    }
+    pred_map: dict[tuple[str, tuple[str, ...]], str] = {}
+    for row in predictions:
+        status = str(row["predicted_status"])
+        if status not in _VALID_STATUSES:
+            raise ValueError(f"Invalid predicted_status: {status!r}")
+        key = (row["rule_id"], tuple(sorted(row["entity_ids"])))
+        if key in pred_map:
+            raise ValueError(f"Duplicate prediction key detected: {key}")
+        pred_map[key] = status
 
     tp = fp = fn = tn = abstained = 0
     definite = 0
@@ -41,6 +48,12 @@ def score_predictions(
         else:
             tn += 1
 
+    extra_keys = set(pred_map) - set(gt_map)
+    out_of_population = len(extra_keys)
+    for extra_key in extra_keys:
+        if pred_map[extra_key] == "FAIL":
+            fp += 1
+
     precision = _safe_div(tp, tp + fp)
     recall = _safe_div(tp, tp + fn)
     f1 = (
@@ -55,6 +68,7 @@ def score_predictions(
         "fn": fn,
         "tn": tn,
         "abstained": abstained,
+        "out_of_population": out_of_population,
         "precision": precision,
         "recall": recall,
         "f1": f1,

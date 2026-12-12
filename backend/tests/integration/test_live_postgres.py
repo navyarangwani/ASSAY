@@ -35,9 +35,13 @@ def _postgres_available() -> bool:
 
 @pytest.mark.skipif(not _postgres_available(), reason="Live Docker Compose Postgres not running")
 def test_live_postgres_dual_db_readonly_health_and_execution() -> None:
-    # 1. Verify all 29 App DB tables + alembic_version exist from Alembic upgrade
+    # 1. Upgrade to head and verify all 34 App DB tables + alembic_version exist
+    from alembic import command
+    from alembic.config import Config
+
+    command.upgrade(Config("alembic.ini"), "head")
     app_engine = create_engine(get_settings().application_database_url)
-    assert len(inspect(app_engine).get_table_names()) == 30
+    assert len(inspect(app_engine).get_table_names()) == 35
 
     # 2. Seed transaction-db as admin
     txn_admin = create_engine(_TXN_ADMIN_URL)

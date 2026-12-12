@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from backend.app.compiler.control_ir import ControlIR
+from backend.app.compiler.sql_compiler import compile_control_ir
 from backend.app.schemas.enums import ControlStatus
 
 _VAGUE_TOKENS = frozenset(
@@ -21,8 +22,12 @@ def validate_control_ir(
     ir: ControlIR,
     source_document_text: str | None = None,
     allowed_schema: dict[str, set[str]] | None = None,
+    *,
+    strict_execution: bool = False,
+    mappings: dict[str, str] | None = None,
+    allowed_tables: frozenset[str] | None = None,
 ) -> ValidationReport:
-    """Run checkpoints C1-C7 on a ControlIR instance."""
+    """Run checkpoints C1-C7 on a ControlIR instance, failing closed when strict."""
     passed: list[str] = []
     errors: list[str] = []
 
@@ -40,12 +45,18 @@ def validate_control_ir(
     else:
         passed.append("C2")
 
-    # C3: Type correctness
+    # C3: Type and currency correctness
     type_ok = True
+    seen_currencies: set[str] = set()
     for pred in ir.applicability.predicates:
         if "amount" in pred.field and isinstance(pred.value, (int, float)) and not pred.currency:
             errors.append(f"C3: Monetary predicate on {pred.field} requires currency.")
             type_ok = False
+        if pred.currency:
+            seen_currencies.add(pred.currency.upper())
+    if len(seen_currencies) > 1:
+        errors.append(f"C3: Conflicting currencies across predicates: {sorted(seen_currencies)}.")
+        type_ok = False
     if type_ok:
         passed.append("C3")
 
@@ -66,19 +77,62 @@ def validate_control_ir(
         passed.append("C5")
 
     # C6: Schema compatibility
-    if allowed_schema is not None:
-        entity_cols = allowed_schema.get(ir.population.entity)
-        if not entity_cols or ir.population.primary_key not in entity_cols:
-            errors.append(
-                f"C6: {ir.population.entity}.{ir.population.primary_key} missing in schema."
-            )
+    schema_ok = True
+    if allowed_schema is None:
+        if strict_execution:
+            errors.append("C6: Strict execution validation requires verified allowed_schema.")
+            schema_ok = False
         else:
             passed.append("C6")
     else:
-        passed.append("C6")
+        mapped_tbl = (
+            mappings.get(ir.population.entity, ir.population.entity)
+            if mappings
+            else ir.population.entity
+        )
+        mapped_pk = (
+            mappings.get(
+                f"{ir.population.entity}.{ir.population.primary_key}", ir.population.primary_key
+            ).split(".")[-1]
+            if mappings
+            else ir.population.primary_key
+        )
+        entity_cols = allowed_schema.get(mapped_tbl) or allowed_schema.get(ir.population.entity)
+        if not entity_cols or mapped_pk not in entity_cols:
+            errors.append(f"C6: {mapped_tbl}.{mapped_pk} missing in schema.")
+            schema_ok = False
+        elif strict_execution:
+            for pred in ir.applicability.predicates:
+                col = (
+                    mappings.get(pred.field, pred.field.split(".")[-1]).split(".")[-1]
+                    if mappings
+                    else pred.field.split(".")[-1]
+                )
+                if col not in entity_cols:
+                    errors.append(f"C6: Predicate field {pred.field!r} missing in schema.")
+                    schema_ok = False
+            if ir.requirement.relationship:
+                rel_tbl = (
+                    mappings.get(ir.requirement.relationship, ir.requirement.relationship)
+                    if mappings
+                    else ir.requirement.relationship
+                )
+                if rel_tbl not in allowed_schema:
+                    errors.append(f"C6: Relationship table {rel_tbl!r} missing in schema.")
+                    schema_ok = False
+        if schema_ok:
+            passed.append("C6")
 
-    # C7: Executability
-    if not errors:
-        passed.append("C7")
+    # C7: Executability (when strict, confirm compiler accepts IR grammar & passes AST guard)
+    if errors:
+        return ValidationReport(valid=False, passed_gates=passed, errors=errors)
 
-    return ValidationReport(valid=len(errors) == 0, passed_gates=passed, errors=errors)
+    if strict_execution:
+        try:
+            compile_control_ir(ir, mappings=mappings, allowed_tables=allowed_tables)
+        except ValueError as exc:
+            errors.append(f"C7: ControlIR unsupported for deterministic compilation: {exc}")
+            return ValidationReport(valid=False, passed_gates=passed, errors=errors)
+
+    passed.append("C7")
+    return ValidationReport(valid=True, passed_gates=passed, errors=errors)

@@ -1,4 +1,4 @@
-"""Agent 3: Schema Mapper — binds logical ControlIR concepts to physical columns."""
+"""Agent 3: Schema Mapper — binds logical ControlIR concepts to physical tables and columns."""
 
 import json
 from dataclasses import dataclass, field
@@ -14,10 +14,15 @@ _LOGICAL_SYNONYMS: dict[str, tuple[str, ...]] = {
     "purchase_order": ("purchase_orders", "po_header", "orders"),
     "purchase_order.po_id": ("po_id", "order_id"),
     "purchase_order.amount": ("amount", "net_value", "total_amount"),
+    "purchase_order.currency": ("currency", "curr", "currency_code"),
     "purchase_order.issued_at": ("issued_at", "released_at", "issue_date"),
     "purchase_order.vendor_id": ("vendor_id", "supplier_ref", "supplier_id"),
     "purchase_order.requester_id": ("requester_id", "requested_by"),
     "po_approvals": ("po_approvals", "approval_log", "order_approvals"),
+    "employee_authorizations": ("employee_authorizations",),
+    "po_amendments": ("po_amendments",),
+    "approved_exceptions": ("approved_exceptions",),
+    "goods_receipts": ("goods_receipts",),
     "payment_allocation": ("payment_allocations", "ap_allocations"),
     "payment_allocation.allocation_id": ("allocation_id", "alloc_id"),
 }
@@ -49,17 +54,21 @@ class SchemaMapperAgent:
         ]
         for pred in ir.applicability.predicates:
             required_logical.append(pred.field)
+            if pred.reference_field:
+                required_logical.append(pred.reference_field)
         if ir.requirement.relationship:
             required_logical.append(ir.requirement.relationship)
 
         mappings: dict[str, str] = {}
         unresolved: list[str] = []
 
-        # Deterministic synonym resolution first
+        # Deterministic synonym + constraint PK resolution first
         entity_table = self._match_table(ir.population.entity, schema)
         if entity_table:
             mappings[ir.population.entity] = entity_table
-            table_cols = {c["name"] for c in schema.tables[entity_table].columns}
+            tbl_info = schema.tables[entity_table]
+            table_cols = {c["name"] for c in tbl_info.columns}
+
             for logical in required_logical:
                 if "." not in logical:
                     tbl = self._match_table(logical, schema)
@@ -69,10 +78,42 @@ class SchemaMapperAgent:
                         unresolved.append(logical)
                     continue
                 col_match = self._match_column(logical, table_cols)
+                if (
+                    col_match is None
+                    and logical == f"{ir.population.entity}.{ir.population.primary_key}"
+                    and len(tbl_info.primary_key) == 1
+                ):
+                    col_match = tbl_info.primary_key[0]
                 if col_match:
                     mappings[logical] = f"{entity_table}.{col_match}"
                 else:
                     unresolved.append(logical)
+
+            # Opportunistically resolve supporting entity columns & companion tables if present
+            if ir.population.entity == "purchase_order":
+                for col_key in (
+                    "purchase_order.amount",
+                    "purchase_order.currency",
+                    "purchase_order.issued_at",
+                    "purchase_order.requester_id",
+                    "purchase_order.vendor_id",
+                ):
+                    if col_key not in mappings:
+                        opt = self._match_column(col_key, table_cols)
+                        if opt:
+                            mappings[col_key] = f"{entity_table}.{opt}"
+            for aux_tbl in (
+                "po_approvals",
+                "employee_authorizations",
+                "po_amendments",
+                "approved_exceptions",
+                "goods_receipts",
+                "payment_allocations",
+            ):
+                if aux_tbl not in mappings:
+                    matched_aux = self._match_table(aux_tbl, schema)
+                    if matched_aux:
+                        mappings[aux_tbl] = matched_aux
         else:
             unresolved.extend(required_logical)
 
@@ -83,7 +124,11 @@ class SchemaMapperAgent:
                 {
                     "unresolved": unresolved,
                     "schema": {
-                        t: [c["name"] for c in info.columns] for t, info in schema.tables.items()
+                        t: {
+                            "columns": [c["name"] for c in info.columns],
+                            "primary_key": info.primary_key,
+                        }
+                        for t, info in schema.tables.items()
                     },
                 }
             )

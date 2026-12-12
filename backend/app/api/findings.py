@@ -1,15 +1,24 @@
 """Finding exploration and append-only HITL review endpoints with HTTP 409 optimistic locking."""
 
-from typing import Annotated, Any
+from datetime import UTC, datetime
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 
-from backend.app.api.deps import ActorDep, DbDep
+from backend.app.api.deps import ActorDep, DbDep, require_permission
 from backend.app.config.permissions import has_permission
-from backend.app.models.app_models import AuditRun, Finding, Review, VerificationResult
+from backend.app.models.app_models import (
+    AuditRun,
+    CheckpointGate,
+    Finding,
+    Review,
+    VerificationResult,
+)
 from backend.app.orchestration.checkpoints import emit_workflow_event
 from backend.app.schemas.enums import FindingLifecycleStatus, ReviewDecision
 
@@ -38,6 +47,7 @@ def list_run_findings(
     lifecycle_status: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[dict[str, Any]]:
+    require_permission(ctx, "run:read")
     run_obj = db.get(AuditRun, run_id)
     if run_obj is None or run_obj.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audit run not found.")
@@ -64,6 +74,7 @@ def list_run_findings(
 
 @router.get("/findings/{finding_id}")
 def get_finding_detail(db: DbDep, ctx: ActorDep, finding_id: str) -> dict[str, Any]:
+    require_permission(ctx, "run:read")
     finding = db.get(Finding, finding_id)
     if finding is None or finding.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found.")
@@ -142,30 +153,100 @@ def submit_finding_review(
             },
         )
 
+    new_lifecycle = _DECISION_STATUS_MAP[body.decision].value
+    upd = cast(
+        CursorResult[Any],
+        db.execute(
+            update(Finding)
+            .where(
+                Finding.id == finding_id,
+                Finding.workspace_id == ctx.workspace_id,
+                Finding.version == body.finding_version,
+            )
+            .values(
+                version=body.finding_version + 1,
+                lifecycle_status=new_lifecycle,
+            )
+        ),
+    )
+    if upd.rowcount != 1:
+        db.rollback()
+        fresh = db.get(Finding, finding_id)
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": "Concurrent modification detected; refresh finding_version.",
+                "current_finding": {
+                    "id": finding_id,
+                    "version": fresh.version if fresh else body.finding_version,
+                    "lifecycle_status": (
+                        fresh.lifecycle_status if fresh else finding.lifecycle_status
+                    ),
+                },
+            },
+        )
+
     review = Review(
         finding_id=finding.id,
-        finding_version=finding.version,
+        finding_version=body.finding_version,
         reviewer_id=ctx.user_id,
         decision=body.decision.value,
         reason_code=body.reason_code,
         reason_text=body.reason_text,
         supporting_evidence_refs=body.supporting_evidence_refs,
     )
-    db.add(review)
-    finding.version += 1
-    finding.lifecycle_status = _DECISION_STATUS_MAP[body.decision].value
-    emit_workflow_event(
-        db,
-        audit_run_id=finding.audit_run_id,
-        event_type="FINDING_REVIEWED",
-        payload={
-            "finding_id": finding.id,
-            "decision": body.decision.value,
-            "reviewer_id": ctx.user_id,
-        },
-    )
-    db.commit()
+    try:
+        db.add(review)
+        gate_status = (
+            "ESCALATED"
+            if body.decision == ReviewDecision.ESCALATE
+            else ("APPROVED" if body.decision == ReviewDecision.ACCEPT else "REJECTED")
+        )
+        gates = (
+            db.execute(
+                select(CheckpointGate).where(
+                    CheckpointGate.audit_run_id == finding.audit_run_id,
+                    CheckpointGate.target_id == finding.id,
+                    CheckpointGate.gate_code.in_(["H5", "H6"]),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for gate in gates:
+            gate.status = gate_status
+            gate.resolved_by = ctx.user_id
+            gate.resolved_at = datetime.now(UTC)
+
+        emit_workflow_event(
+            db,
+            audit_run_id=finding.audit_run_id,
+            event_type="FINDING_REVIEWED",
+            payload={
+                "finding_id": finding.id,
+                "decision": body.decision.value,
+                "reviewer_id": ctx.user_id,
+            },
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        fresh = db.get(Finding, finding_id)
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": "Concurrent review conflict on finding_version.",
+                "current_finding": {
+                    "id": finding_id,
+                    "version": fresh.version if fresh else body.finding_version,
+                    "lifecycle_status": (
+                        fresh.lifecycle_status if fresh else finding.lifecycle_status
+                    ),
+                },
+            },
+        )
     db.refresh(review)
+    db.refresh(finding)
 
     return {
         "review_id": review.id,

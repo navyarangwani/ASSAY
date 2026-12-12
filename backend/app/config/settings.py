@@ -21,8 +21,17 @@ class Settings(BaseSettings):
     )
     redis_url: str = "redis://localhost:6379/0"
     llm_provider_api_key: str = ""
+    llm_provider_base_url: str = ""
+    llm_provider_model: str = ""
     trace_provider_api_key: str = ""
     artifact_signing_key_reference: str = "local-dev-key"
+    external_signer_key_b64: str = ""
+    artifact_verification_public_key_b64: str = ""
+    artifact_storage_dir: str = "assay_artifacts"
+    evaluator_labels_dir: str = "assay_eval_labels"
+    inline_worker_execution: bool = False
+    worker_lease_seconds: int = 120
+    worker_poll_interval_seconds: float = 0.5
     session_secret: str = "dev-only-change-in-prod"
     cors_origins: list[str] = ["http://localhost:5173"]
 

@@ -42,11 +42,19 @@ def inspect_schema_duckdb(
     conn: duckdb.DuckDBPyConnection,
     allowed_tables: frozenset[str] | None = DEFAULT_ALLOWED_TABLES,
 ) -> SchemaInspection:
-    """Inspect allowlisted table metadata and primary keys in DuckDB."""
+    """Inspect allowlisted table metadata and real PK constraints in DuckDB."""
     rows = conn.execute(
         "SELECT table_name, column_name, data_type FROM information_schema.columns "
         "WHERE table_schema = 'main' ORDER BY table_name, ordinal_position"
     ).fetchall()
+    pk_rows = conn.execute(
+        "SELECT table_name, constraint_column_names FROM duckdb_constraints() "
+        "WHERE constraint_type = 'PRIMARY KEY'"
+    ).fetchall()
+    pk_by_table: dict[str, list[str]] = {
+        str(tbl): [str(c) for c in cols] for tbl, cols in pk_rows if cols
+    }
+
     grouped: dict[str, list[dict[str, str]]] = {}
     for tbl, col, dtype in rows:
         if allowed_tables is not None and tbl not in allowed_tables:
@@ -54,7 +62,11 @@ def inspect_schema_duckdb(
         grouped.setdefault(tbl, []).append({"name": col, "type": dtype})
 
     tables = {
-        tbl: TableSchemaInfo(table=tbl, columns=cols, primary_key=[cols[0]["name"]] if cols else [])
+        tbl: TableSchemaInfo(
+            table=tbl,
+            columns=cols,
+            primary_key=pk_by_table.get(tbl) or ([cols[0]["name"]] if cols else []),
+        )
         for tbl, cols in grouped.items()
     }
     return SchemaInspection(tables=tables, schema_fingerprint=_compute_fingerprint(tables))

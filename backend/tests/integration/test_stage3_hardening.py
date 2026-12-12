@@ -38,6 +38,7 @@ from backend.app.schemas.enums import ClassificationStatus, Role, RunStatus
 from backend.app.services.evidence import collect_and_seal_evidence
 from backend.app.services.integrity import verify_run_integrity
 from backend.app.services.memory import approve_lesson, propose_lesson
+from backend.app.services.storage import sha256_file
 
 
 def _make_session() -> Session:
@@ -172,7 +173,7 @@ def test_graph_applies_scoped_lesson_and_preserves_unverified_failures(tmp_path:
             version=1,
             schema_name="main",
             schema_fingerprint="fp",
-            content_hash="ch",
+            content_hash=sha256_file(db_file),
             manifest={"duckdb_path": str(db_file)},
         )
     )
@@ -327,7 +328,7 @@ def test_graph_runs_bounded_verifier_disagreement_replan(tmp_path: Path) -> None
             version=1,
             schema_name="main",
             schema_fingerprint="fp",
-            content_hash="ch",
+            content_hash=sha256_file(db_file),
             manifest={"duckdb_path": str(db_file)},
         )
     )

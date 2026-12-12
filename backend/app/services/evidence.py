@@ -1,18 +1,20 @@
-"""Deterministic evidence collector sealing immutable records and append-only chain events."""
+"""Deterministic evidence collector sealing v2 records, O(log N) Merkle, and anchors."""
 
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.models.app_models import AuditRun, EvidenceEvent, EvidenceRecord
+from backend.app.models.app_models import AuditRun, DatasetSnapshot, EvidenceEvent, EvidenceRecord
+from backend.app.services.anchor import advance_merkle_frontier, load_run_anchor, save_run_anchor
 from backend.app.services.integrity import (
+    CANONICAL_FORMAT_VERSION,
     GENESIS_HASH,
     CheckpointSigner,
     canonical_dict,
     compute_chain_hash,
-    compute_merkle_root,
     evidence_hash,
 )
 
@@ -35,10 +37,12 @@ def collect_and_seal_evidence(
     classification: str,
     verification_status: str,
     signer: CheckpointSigner | None = None,
+    anchor_root: Path | None = None,
 ) -> tuple[EvidenceRecord, EvidenceEvent]:
-    """Deterministically serialize evidence, compute SHA-256, and append a signed chain link."""
+    """Serialize canonical v2 evidence, update O(log N) Merkle chain, and publish anchor."""
     payload = canonical_dict(
         {
+            "canonical_version": CANONICAL_FORMAT_VERSION,
             "finding_id": finding_id,
             "run_id": audit_run_id,
             "control_id": control_id,
@@ -55,6 +59,7 @@ def collect_and_seal_evidence(
             "collected_at": datetime.now(UTC),
         }
     )
+
     # Lock parent AuditRun first to serialize genesis (sequence=1) across concurrent workers
     run_lock = db.execute(
         select(AuditRun).where(AuditRun.id == audit_run_id).with_for_update()
@@ -72,7 +77,6 @@ def collect_and_seal_evidence(
     db.add(rec)
     db.flush()
 
-    # Lock latest chain head for transactional concurrency safety
     head = (
         db.execute(
             select(EvidenceEvent)
@@ -89,33 +93,58 @@ def collect_and_seal_evidence(
     next_seq = prev_seq + 1
     new_chain = compute_chain_hash(next_seq, prev_chain, rec_hash)
 
-    prior_hashes = list(
-        db.execute(
-            select(EvidenceEvent.record_hash)
-            .where(EvidenceEvent.audit_run_id == audit_run_id)
-            .order_by(EvidenceEvent.sequence.asc())
-        )
-        .scalars()
-        .all()
-    )
-    merkle_root = compute_merkle_root([*prior_hashes, rec_hash])
+    # Incremental O(log N) Merkle accumulator using persisted external frontier when synced
+    frontier: list[str | None] = []
+    if prev_seq > 0:
+        prev_anchor = load_run_anchor(audit_run_id, root=anchor_root)
+        if prev_anchor is not None and prev_anchor.final_sequence == prev_seq:
+            frontier = list(prev_anchor.frontier_hashes)
+        else:
+            prior_hashes = list(
+                db.execute(
+                    select(EvidenceEvent.record_hash)
+                    .where(EvidenceEvent.audit_run_id == audit_run_id)
+                    .order_by(EvidenceEvent.sequence.asc())
+                )
+                .scalars()
+                .all()
+            )
+            for h in prior_hashes:
+                frontier, _ = advance_merkle_frontier(frontier, h)
+
+    new_frontier, merkle_root = advance_merkle_frontier(frontier, rec_hash)
+
     active_signer = signer or CheckpointSigner()
-    signature = active_signer.sign_checkpoint(
+    checkpoint_sig = active_signer.sign_checkpoint(
         audit_run_id=audit_run_id,
         sequence=next_seq,
         chain_hash_val=new_chain,
         merkle_root=merkle_root,
     )
 
-    ev = EvidenceEvent(
+    event = EvidenceEvent(
         audit_run_id=audit_run_id,
         evidence_record_id=rec.id,
         sequence=next_seq,
         previous_chain_hash=prev_chain,
         record_hash=rec_hash,
         chain_hash=new_chain,
-        checkpoint_signature=signature,
+        checkpoint_signature=checkpoint_sig,
     )
-    db.add(ev)
+    db.add(event)
     db.flush()
-    return rec, ev
+
+    snap_obj = db.get(DatasetSnapshot, run_lock.dataset_snapshot_id)
+    snapshot_hash = snap_obj.content_hash if snap_obj is not None else "unknown"
+    anchor = active_signer.sign_anchor(
+        audit_run_id=audit_run_id,
+        final_sequence=next_seq,
+        final_chain_hash=new_chain,
+        merkle_root=merkle_root,
+        total_records=next_seq,
+        policy_hash=policy_hash,
+        snapshot_hash=snapshot_hash,
+        frontier_hashes=new_frontier,
+    )
+    save_run_anchor(anchor, root=anchor_root)
+    return rec, event

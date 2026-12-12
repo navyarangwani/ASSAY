@@ -24,9 +24,16 @@ from backend.app.compiler.control_ir import (
 from backend.app.compiler.sql_compiler import CompiledQuery
 from backend.app.db.session import get_app_db
 from backend.app.main import app
-from backend.app.models.app_models import Base, ToolCall, Workspace
+from backend.app.models.app_models import (
+    Base,
+    ToolCall,
+    User,
+    Workspace,
+    WorkspaceMembership,
+)
 from backend.app.providers.llm import ModelProviderAdapter
 from backend.app.schemas.enums import Role, RunStatus
+from backend.app.services.auth import issue_access_token
 from backend.app.services.budget_tracker import BudgetExhaustedError, BudgetTracker
 from backend.app.services.ingestion import chunk_pages_into_clauses, extract_document_pages
 from backend.app.tools.gateway import GatewayContext, ToolGateway
@@ -206,6 +213,20 @@ def test_api_end_to_end_and_cross_tenant_isolation(tmp_path: Path) -> None:
     SessionLocal = _make_shared_sqlite_factory()
     with SessionLocal() as db:
         db.add_all([Workspace(id="WS-A", name="Alpha"), Workspace(id="WS-B", name="Beta")])
+        db.add_all(
+            [
+                User(id="U-A", email="ua@alpha.test", display_name="User A"),
+                User(id="U-B", email="ub@beta.test", display_name="User B"),
+                User(id="REV-A", email="reva@alpha.test", display_name="Reviewer A"),
+            ]
+        )
+        db.add_all(
+            [
+                WorkspaceMembership(workspace_id="WS-A", user_id="U-A", role="ANALYST"),
+                WorkspaceMembership(workspace_id="WS-B", user_id="U-B", role="ANALYST"),
+                WorkspaceMembership(workspace_id="WS-A", user_id="REV-A", role="REVIEWER"),
+            ]
+        )
         db.commit()
 
     def _override_db():
@@ -216,9 +237,18 @@ def test_api_end_to_end_and_cross_tenant_isolation(tmp_path: Path) -> None:
     try:
         with patch("backend.app.api.runs.AppSessionLocal", SessionLocal):
             client = TestClient(app)
-            hdr_a = {"X-Workspace-ID": "WS-A", "X-User-ID": "U-A", "X-User-Role": "ANALYST"}
-            hdr_b = {"X-Workspace-ID": "WS-B", "X-User-ID": "U-B", "X-User-Role": "ANALYST"}
-            hdr_rev_a = {"X-Workspace-ID": "WS-A", "X-User-ID": "REV-A", "X-User-Role": "REVIEWER"}
+            hdr_a = {
+                "Authorization": f"Bearer {issue_access_token('U-A')}",
+                "X-Workspace-ID": "WS-A",
+            }
+            hdr_b = {
+                "Authorization": f"Bearer {issue_access_token('U-B')}",
+                "X-Workspace-ID": "WS-B",
+            }
+            hdr_rev_a = {
+                "Authorization": f"Bearer {issue_access_token('REV-A')}",
+                "X-Workspace-ID": "WS-A",
+            }
 
             # Auth header checks
             assert client.get("/api/v1/policies").status_code == 401
@@ -315,10 +345,10 @@ def test_api_end_to_end_and_cross_tenant_isolation(tmp_path: Path) -> None:
             assert replay.json()["idempotent_replay"] is True
             assert replay.json()["run_id"] == run_id
 
-            # Verify completed run status, per-control counts, cross-tenant denial, and SSE stream
+            # Verify completed execution enters REVIEWING until H5/H8 gates clear
             status_a = client.get(f"/api/v1/runs/{run_id}", headers=hdr_a)
             assert status_a.status_code == 200
-            assert status_a.json()["status"] == RunStatus.COMPLETED.value
+            assert status_a.json()["status"] == RunStatus.REVIEWING.value
             assert client.get(f"/api/v1/runs/{run_id}", headers=hdr_b).status_code == 404
 
             ctrls = client.get(f"/api/v1/runs/{run_id}/controls", headers=hdr_a).json()

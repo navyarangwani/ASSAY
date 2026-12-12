@@ -57,9 +57,16 @@ def test_verify_transaction_readonly_helper() -> None:
 
 def test_alembic_offline_upgrade_sql_generates_29_tables(capsys) -> None:
     cfg = Config("alembic.ini")
+    command.upgrade(cfg, "0001_initial_app_schema", sql=True)
+    ddl_0001 = capsys.readouterr().out
+    assert ddl_0001.count("CREATE TABLE ") == 30  # 29 domain tables + alembic_version
+    assert "CREATE TABLE audit_runs" in ddl_0001
+    assert "CREATE TABLE evidence_events" in ddl_0001
+    assert "CREATE TABLE governance_releases" in ddl_0001
+
     command.upgrade(cfg, "head", sql=True)
-    ddl = capsys.readouterr().out
-    assert ddl.count("CREATE TABLE ") == 30  # 29 app tables + alembic_version
-    assert "CREATE TABLE audit_runs" in ddl
-    assert "CREATE TABLE evidence_events" in ddl
-    assert "CREATE TABLE governance_releases" in ddl
+    ddl_head = capsys.readouterr().out
+    assert ddl_head.count("CREATE TABLE ") == 35  # 29 + 5 Wave 4 operational + alembic_version
+    assert "CREATE TABLE run_jobs" in ddl_head
+    assert "CREATE TABLE checkpoint_gates" in ddl_head
+    assert "CREATE TABLE langgraph_checkpoints" in ddl_head

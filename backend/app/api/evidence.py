@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
 
-from backend.app.api.deps import ActorDep, DbDep
+from backend.app.api.deps import ActorDep, DbDep, require_permission
 from backend.app.models.app_models import AuditRun, EvidenceEvent, EvidenceRecord, Finding
 from backend.app.services.integrity import verify_run_integrity
 
@@ -15,6 +15,7 @@ router = APIRouter(tags=["evidence"])
 
 @router.get("/findings/{finding_id}/evidence")
 def get_finding_evidence(db: DbDep, ctx: ActorDep, finding_id: str) -> list[dict[str, Any]]:
+    require_permission(ctx, "run:read")
     finding = db.get(Finding, finding_id)
     if finding is None or finding.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found.")
@@ -44,6 +45,7 @@ def get_finding_evidence(db: DbDep, ctx: ActorDep, finding_id: str) -> list[dict
 
 @router.get("/runs/{run_id}/integrity")
 def check_run_integrity(db: DbDep, ctx: ActorDep, run_id: str) -> dict[str, Any]:
+    require_permission(ctx, "run:read")
     run_obj = db.get(AuditRun, run_id)
     if run_obj is None or run_obj.workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audit run not found.")

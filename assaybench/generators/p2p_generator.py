@@ -14,7 +14,7 @@ from typing import Any
 import duckdb
 
 from assaybench.ground_truth.reference_queries import compute_ground_truth_labels
-from assaybench.schemas.p2p_tables import create_p2p_tables_duckdb
+from assaybench.schemas.p2p_tables import TxnBase, create_p2p_tables_duckdb
 
 
 @dataclass(frozen=True)
@@ -25,12 +25,31 @@ class GeneratorConfig:
     vendors: int = 400
     employees: int = 120
     purchase_orders: int = 10000
-    scenario: str = "standard"  # clean | standard | small
+    scenario: str = "standard"  # clean | standard | small | large
     currency: str = "INR"
 
 
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def compute_canonical_db_sha256(conn: duckdb.DuckDBPyConnection) -> str:
+    """Compute a deterministic SHA-256 across sorted rows of all snapshot tables."""
+    h = hashlib.sha256()
+    for table in sorted(TxnBase.metadata.sorted_tables, key=lambda t: t.name):
+        h.update(table.name.encode("utf-8"))
+        cols = [c.name for c in table.columns]
+        order_cols = [c.name for c in table.primary_key.columns] or cols
+        rows = conn.execute(
+            f"SELECT {', '.join(cols)} FROM {table.name} ORDER BY {', '.join(order_cols)}"
+        ).fetchall()
+        for row in rows:
+            serialized = json.dumps(
+                [val.isoformat() if isinstance(val, datetime) else str(val) for val in row],
+                separators=(",", ":"),
+            )
+            h.update(serialized.encode("utf-8"))
+    return h.hexdigest()
 
 
 def _create_tables_in_duckdb(db_path: Path) -> duckdb.DuckDBPyConnection:
@@ -59,11 +78,22 @@ def _bulk_insert(
     )
 
 
-def generate_dataset(config: GeneratorConfig, output_dir: Path) -> dict[str, Any]:
+def generate_dataset(
+    config: GeneratorConfig,
+    output_dir: Path,
+    *,
+    labels_dir: Path | None = None,
+    write_labels: bool = True,
+) -> dict[str, Any]:
     """Generate a reproducible P2P snapshot, manifest, and isolated ground-truth labels."""
     output_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(config.seed)
-    po_count = 200 if config.scenario == "small" else config.purchase_orders
+    if config.scenario == "small":
+        po_count = 200
+    elif config.scenario == "large":
+        po_count = 25000
+    else:
+        po_count = config.purchase_orders
     base_ts = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
 
     db_path = output_dir / f"{config.dataset_id}_{config.scenario}.duckdb"
@@ -126,7 +156,10 @@ def generate_dataset(config: GeneratorConfig, output_dir: Path) -> dict[str, Any
         req_id = f"PR-{i:06d}"
         requester = f"EMP-{rng.randint(41, config.employees):04d}"
         vendor = f"VND-{rng.randint(1, config.vendors):04d}"
-        issued_at = base_ts + timedelta(days=rng.randint(0, 330), hours=rng.randint(1, 8))
+        month_offset = (i - 1) % max(1, config.period_months)
+        year = base_ts.year + (base_ts.month - 1 + month_offset) // 12
+        month = (base_ts.month - 1 + month_offset) % 12 + 1
+        issued_at = datetime(year, month, rng.randint(1, 28), rng.randint(9, 17), 0, tzinfo=UTC)
 
         high_val = (i in v01_set) or (i in exempt_set) or (rng.random() < 0.20)
         if i % 100 == 0 and not high_val:
@@ -232,23 +265,32 @@ def generate_dataset(config: GeneratorConfig, output_dir: Path) -> dict[str, Any
             _bulk_insert(conn, tmp_dir, tbl, batch)
         conn.commit()
 
-    labels = compute_ground_truth_labels(conn)
+    canonical_hash = compute_canonical_db_sha256(conn)
+    labels = compute_ground_truth_labels(conn) if write_labels else []
     conn.close()
 
-    labels_path = output_dir / f"{config.dataset_id}_{config.scenario}_labels.json"
-    labels_path.write_text(json.dumps(labels, indent=2), encoding="utf-8")
+    labels_sha256: str | None = None
+    if write_labels:
+        target_label_dir = labels_dir if labels_dir is not None else output_dir
+        target_label_dir.mkdir(parents=True, exist_ok=True)
+        labels_path = target_label_dir / f"{config.dataset_id}_{config.scenario}_labels.json"
+        labels_path.write_text(json.dumps(labels, indent=2), encoding="utf-8")
+        labels_sha256 = _sha256_file(labels_path)
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "dataset_id": config.dataset_id,
         "scenario": config.scenario,
         "seed": config.seed,
+        "period_months": config.period_months,
         "purchase_orders": po_count,
         "db_file": db_path.name,
         "db_sha256": _sha256_file(db_path),
-        "ground_truth_sha256": _sha256_file(labels_path),
-        "total_labels": len(labels),
-        "planted_fail_count": sum(1 for x in labels if x["expected_status"] == "FAIL"),
+        "canonical_data_sha256": canonical_hash,
     }
+    if write_labels:
+        manifest["ground_truth_sha256"] = labels_sha256
+        manifest["total_labels"] = len(labels)
+        manifest["planted_fail_count"] = sum(1 for x in labels if x["expected_status"] == "FAIL")
     manifest_path = output_dir / f"{config.dataset_id}_{config.scenario}_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest

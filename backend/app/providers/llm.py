@@ -8,7 +8,10 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import TypeVar
 
+import httpx
 from pydantic import BaseModel, ValidationError
+
+from backend.app.config.settings import get_settings
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -102,3 +105,49 @@ class ModelProviderAdapter:
         raise ValueError(
             f"Structured output validation failed after {max_retries + 1} attempts: {last_error}"
         )
+
+
+def _build_http_transport(*, api_key: str, base_url: str, default_model: str) -> TransportFn:
+    """Create an OpenAI-compatible chat-completions transport using httpx."""
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+
+    def _transport(model_id: str, system_prompt: str, user_payload: str) -> tuple[str, int, int]:
+        model_name = default_model or model_id
+        resp = httpx.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+                "temperature": 0,
+            },
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        content = str(body["choices"][0]["message"]["content"])
+        usage = body.get("usage") or {}
+        return (
+            content,
+            int(usage.get("prompt_tokens", 0)),
+            int(usage.get("completion_tokens", 0)),
+        )
+
+    return _transport
+
+
+def get_model_provider() -> ModelProviderAdapter:
+    """Return configured ModelProviderAdapter (offline deterministic when unconfigured)."""
+    settings = get_settings()
+    if settings.llm_provider_api_key and settings.llm_provider_base_url:
+        return ModelProviderAdapter(
+            transport=_build_http_transport(
+                api_key=settings.llm_provider_api_key,
+                base_url=settings.llm_provider_base_url,
+                default_model=settings.llm_provider_model,
+            )
+        )
+    return ModelProviderAdapter(transport=None)

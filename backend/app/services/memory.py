@@ -43,8 +43,11 @@ def propose_lesson(
     if finding is None or finding.workspace_id != workspace_id:
         raise ValueError("Source review does not belong to workspace.")
 
+    ctrl = db.get(Control, control_id)
+    if ctrl is not None and ctrl.workspace_id != workspace_id:
+        raise ValueError("Control does not belong to workspace.")
     resolved_ctrl_id = control_id
-    if db.get(Control, control_id) is None:
+    if ctrl is None:
         matched_ctrl = (
             db.execute(
                 select(Control).where(
@@ -119,8 +122,55 @@ def revoke_lesson(
     return lesson
 
 
+def reject_lesson(
+    db: Session,
+    *,
+    workspace_id: str,
+    lesson_id: str,
+    actor_role: Role,
+) -> ReviewerLesson:
+    """Reject a PROPOSED lesson cleanly before activation."""
+    if not has_permission(actor_role, "lesson:approve"):
+        raise PermissionError(f"Role {actor_role.value} cannot reject lessons.")
+    lesson = db.get(ReviewerLesson, lesson_id)
+    if lesson is None or lesson.workspace_id != workspace_id:
+        raise ValueError("Lesson not found.")
+    if lesson.status != LessonStatus.PROPOSED.value:
+        raise ValueError(f"Lesson {lesson_id} is {lesson.status}, expected PROPOSED.")
+
+    lesson.status = LessonStatus.REJECTED.value
+    db.commit()
+    db.refresh(lesson)
+    return lesson
+
+
+def expire_lesson(
+    db: Session,
+    *,
+    workspace_id: str,
+    lesson_id: str,
+    actor_role: Role,
+) -> ReviewerLesson:
+    """Expire an existing lesson immediately."""
+    if not has_permission(actor_role, "lesson:revoke"):
+        raise PermissionError(f"Role {actor_role.value} cannot expire lessons.")
+    lesson = db.get(ReviewerLesson, lesson_id)
+    if lesson is None or lesson.workspace_id != workspace_id:
+        raise ValueError("Lesson not found.")
+
+    lesson.status = LessonStatus.EXPIRED.value
+    db.commit()
+    db.refresh(lesson)
+    return lesson
+
+
 def mark_lessons_for_revalidation(
-    db: Session, *, workspace_id: str, control_id: str, current_policy_version: int
+    db: Session,
+    *,
+    workspace_id: str,
+    control_id: str,
+    current_policy_version: int,
+    commit: bool = True,
 ) -> int:
     """Invalidate active lessons bound to superseded policy versions."""
     stale = (
@@ -137,12 +187,24 @@ def mark_lessons_for_revalidation(
     )
     for lesson in stale:
         lesson.status = LessonStatus.REQUIRES_REVALIDATION.value
-    db.commit()
+    if commit:
+        db.commit()
     return len(stale)
 
 
 def _as_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _parse_dt(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return _as_utc(value)
+    if isinstance(value, str) and value:
+        try:
+            return _as_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
+        except ValueError:
+            return None
+    return None
 
 
 def retrieve_applicable_lessons(
@@ -154,7 +216,7 @@ def retrieve_applicable_lessons(
     entity_context: dict[str, Any],
     as_of: datetime | None = None,
 ) -> LessonRetrievalResult:
-    """Match active, unexpired lessons against pattern, conditions, and evidence."""
+    """Match active, unexpired lessons against non-empty patterns, date-bounded evidence."""
     now = _as_utc(as_of or datetime.now(UTC))
     ctrl_ids = [control_id] if isinstance(control_id, str) else list(control_id)
     candidates = (
@@ -172,10 +234,39 @@ def retrieve_applicable_lessons(
 
     applicable: list[ReviewerLesson] = []
     context_only: list[ReviewerLesson] = []
-    verified_conditions = set(entity_context.get("verified_conditions", []))
-    evidence_ids = entity_context.get("supporting_evidence_ids", [])
+
+    raw_active_excs = entity_context.get("active_exceptions")
+    if isinstance(raw_active_excs, list):
+        exc_as_of = _parse_dt(entity_context.get("entity_as_of")) or now
+        scoped_excs = []
+        for exc in raw_active_excs:
+            if not isinstance(exc, dict):
+                continue
+            if not exc.get("authorized", True):
+                continue
+            vf = _parse_dt(exc.get("valid_from"))
+            vt = _parse_dt(exc.get("valid_until") or exc.get("valid_to"))
+            if vf is not None and exc_as_of < vf:
+                continue
+            if vt is not None and exc_as_of > vt:
+                continue
+            exc_ctrl = exc.get("control_id")
+            if exc_ctrl is not None and str(exc_ctrl) not in ctrl_ids:
+                continue
+            scoped_excs.append(exc)
+        verified_conditions = {str(e["scope"]) for e in scoped_excs if e.get("scope")} | {
+            str(e["reason"]) for e in scoped_excs if e.get("reason")
+        }
+        evidence_ids = [
+            str(e["exception_id"]) for e in scoped_excs if e.get("exception_id") is not None
+        ]
+    else:
+        verified_conditions = set(entity_context.get("verified_conditions", []))
+        evidence_ids = [str(eid) for eid in entity_context.get("supporting_evidence_ids", [])]
 
     for lesson in candidates:
+        if not lesson.pattern:
+            continue
         if not (_as_utc(lesson.valid_from) <= now <= _as_utc(lesson.valid_until)):
             continue
         pattern_match = all(entity_context.get(k) == v for k, v in lesson.pattern.items())

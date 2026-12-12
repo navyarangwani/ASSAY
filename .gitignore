@@ -16,6 +16,8 @@ build/
 !.env.example
 
 # Generated local artifacts & benchmark outputs
+assay_artifacts/
+assay_eval_labels/
 assaybench/artifacts/
 *.duckdb
 *.sqlite

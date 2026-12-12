@@ -59,6 +59,11 @@ def test_all_29_app_tables_create_cleanly_with_constraints() -> None:
         "workpapers",
         "governance_releases",
         "evaluation_runs",
+        "run_jobs",
+        "checkpoint_gates",
+        "langgraph_checkpoints",
+        "langgraph_checkpoint_blobs",
+        "langgraph_checkpoint_writes",
     }
     assert expected == tables
 

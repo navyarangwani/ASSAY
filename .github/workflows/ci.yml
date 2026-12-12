@@ -8,15 +8,71 @@ on:
 jobs:
   lint-type-test:
     runs-on: ubuntu-latest
+    services:
+      application-db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: assay_app
+          POSTGRES_USER: assay_app
+          POSTGRES_PASSWORD: assay_app_dev
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U assay_app -d assay_app"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      transaction-db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: assay_txn
+          POSTGRES_USER: assay_txn_admin
+          POSTGRES_PASSWORD: assay_txn_admin_dev
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U assay_txn_admin -d assay_txn"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    env:
+      APPLICATION_DATABASE_URL: postgresql+psycopg://assay_app:assay_app_dev@localhost:55432/assay_app
+      TRANSACTION_READONLY_DATABASE_URL: postgresql+psycopg://assay_ro:assay_ro_dev@localhost:55433/assay_txn
+      REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: pip install -e ".[dev]"
+      - name: Provision read-only role on transaction-db
+        run: |
+          psql "postgresql://assay_txn_admin:assay_txn_admin_dev@localhost:55433/assay_txn" -f infrastructure/postgres/init-transaction-readonly.sql
+        env:
+          PGPASSWORD: assay_txn_admin_dev
+      - run: ruff format --check backend assaybench
       - run: ruff check backend assaybench
       - run: mypy backend/app assaybench
-      - run: pytest -q
+      - run: alembic upgrade head
+      - run: pytest -v
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: |
+          npm ci
+          npm run build
 
   secret-scan:
     runs-on: ubuntu-latest

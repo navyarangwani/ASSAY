@@ -1,0 +1,83 @@
+services:
+  application-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: assay_app
+      POSTGRES_USER: assay_app
+      POSTGRES_PASSWORD: assay_app_dev
+    ports:
+      - "55432:5432"
+    volumes:
+      - app_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assay_app -d assay_app"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  transaction-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: assay_txn
+      POSTGRES_USER: assay_txn_admin
+      POSTGRES_PASSWORD: assay_txn_admin_dev
+    ports:
+      - "55433:5432"
+    volumes:
+      - txn_db_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init-transaction-readonly.sql:/docker-entrypoint-initdb.d/01-readonly.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assay_txn_admin -d assay_txn"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - .env.example
+    environment:
+      APPLICATION_DATABASE_URL: postgresql+psycopg://assay_app:assay_app_dev@application-db:5432/assay_app
+      TRANSACTION_READONLY_DATABASE_URL: postgresql+psycopg://assay_ro:assay_ro_dev@transaction-db:5432/assay_txn
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    depends_on:
+      application-db:
+        condition: service_healthy
+      transaction-db:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-c", "print('ASSAY worker ready for orchestration stage')"]
+    env_file:
+      - .env.example
+    depends_on:
+      - redis
+      - application-db
+      - transaction-db
+
+  frontend:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    ports:
+      - "5173:5173"
+    depends_on:
+      - api
+
+volumes:
+  app_db_data:
+  txn_db_data:

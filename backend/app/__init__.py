@@ -1,0 +1,1 @@
+"""ASSAY FastAPI application package."""

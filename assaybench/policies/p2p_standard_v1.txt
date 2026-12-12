@@ -1,0 +1,13 @@
+ACME INDIA ENTERPRISES — PROCURE-TO-PAY CONTROL POLICY (v1)
+
+Section 4.1 — High-Value Purchase Authorization (P2P-001)
+Purchase orders exceeding INR 500000 must receive approval from two distinct authorized employees before issuance.
+
+Section 4.2 — Segregation of Duties (P2P-002)
+The employee requesting a purchase order cannot approve that purchase order.
+
+Section 4.3 — Pre-Issuance Approval Timing (P2P-003)
+All qualifying purchase order approvals must occur on or before the purchase order issuance timestamp.
+
+Section 4.4 — Three-Way Receipt Prerequisite (P2P-004)
+Payments allocated to purchase-order invoices must not occur before a valid goods receipt is recorded.

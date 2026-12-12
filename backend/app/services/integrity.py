@@ -13,7 +13,9 @@ from uuid import UUID
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
+    Ed25519PrivateKey as SigningKey,
+)
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 from sqlalchemy import select
@@ -111,11 +113,11 @@ def compute_merkle_root(ordered_hashes: list[str]) -> str:
 class CheckpointSigner:
     """Ed25519 checkpoint signing and verification backed by configured key reference."""
 
-    def __init__(self, private_key: Ed25519PrivateKey | None = None) -> None:
+    def __init__(self, private_key: SigningKey | None = None) -> None:
         if private_key is None:
             key_ref = get_settings().artifact_signing_key_reference
             seed = hashlib.sha256(key_ref.encode("utf-8")).digest()
-            private_key = Ed25519PrivateKey.from_private_bytes(seed)
+            private_key = SigningKey.from_private_bytes(seed)
         self._private_key = private_key
         self._public_key = private_key.public_key()
 

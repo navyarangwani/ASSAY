@@ -1,0 +1,2 @@
+# False positive: type annotation `private_key: Ed25519PrivateKey` matched generic-api-key by entropy
+1ea5090925c0205d018a6a362e592492c05ae63d:backend/app/services/integrity.py:generic-api-key:114

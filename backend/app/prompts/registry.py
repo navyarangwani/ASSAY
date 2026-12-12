@@ -56,4 +56,15 @@ PROMPT_REGISTRY: dict[str, PromptSpec] = {
             "Never emit DML, DDL, multi-statements, or unallowlisted functions."
         ),
     ),
+    "verifier": PromptSpec(
+        prompt_id="PROMPT-VERIFIER",
+        version="1.0.0",
+        agent_id="assay-verifier",
+        system_template=(
+            "You are ASSAY Independent Adversarial Verifier. Reconstruct control logic blindly "
+            "from the policy clause, ControlIR, and schema without executor SQL or findings. "
+            "Produce a single read-only SELECT returning (entity_id, test_status). "
+            "Challenge both false positives and false negatives."
+        ),
+    ),
 }

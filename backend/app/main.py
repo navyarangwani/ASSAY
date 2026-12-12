@@ -7,11 +7,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from backend.app.api import datasets, policies, runs
 from backend.app.config.settings import get_settings
 from backend.app.db.session import TxnReadOnlySessionLocal, get_app_db, verify_transaction_readonly
 
 settings = get_settings()
 app = FastAPI(title="ASSAY API", version="0.1.0", openapi_url=f"{settings.api_prefix}/openapi.json")
+
+app.include_router(policies.router, prefix=settings.api_prefix)
+app.include_router(datasets.router, prefix=settings.api_prefix)
+app.include_router(runs.router, prefix=settings.api_prefix)
 
 app.add_middleware(
     CORSMiddleware,

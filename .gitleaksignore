@@ -1,2 +1,3 @@
-# False positive: type annotation `private_key: Ed25519PrivateKey` matched generic-api-key by entropy
+# Ignore false-positive generic-api-key fingerprints on historical commits
 1ea5090925c0205d018a6a362e592492c05ae63d:backend/app/services/integrity.py:generic-api-key:114
+6a10c949cd8aa7ab29ecf477a78411a39b9f22c3:.gitleaksignore:generic-api-key:1
